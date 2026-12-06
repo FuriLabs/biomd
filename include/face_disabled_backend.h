@@ -1,6 +1,6 @@
-/**
- * SPDX-License-Identifier: GPL-2.0-only
- * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
 #ifndef FACE_DISABLED_BACKEND_H

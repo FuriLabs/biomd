@@ -1,6 +1,6 @@
-/**
- * SPDX-License-Identifier: GPL-2.0-only
- * Copyright (C) 2025 Bardia Moshiri <bardia@furilabs.com>
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
 #define PAM_SM_AUTH
