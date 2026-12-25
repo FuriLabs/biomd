@@ -11,17 +11,28 @@
 #define PHOSH_LOCKSCREEN_SCHEMA "sm.puri.phosh.lockscreen"
 #define PHOSH_REQUIRE_UNLOCK_KEY "require-unlock"
 
+#define GNOME_SCREENSAVER_BUS_NAME "org.gnome.ScreenSaver"
+#define GNOME_SCREENSAVER_OBJECT_PATH "/org/gnome/ScreenSaver"
+#define GNOME_SCREENSAVER_INTERFACE "org.gnome.ScreenSaver"
+
 typedef struct {
     GDBusConnection *connection;
     GDBusProxy *login1_manager_proxy;
     GDBusProxy *session_proxy;
     GDBusProxy *secrets_proxy;
+    GDBusProxy *screensaver_proxy;
 
     guint properties_changed_id;
 
     GSettings *phosh_lockscreen_settings;
     guint phosh_changed_id;
     gboolean phosh_require_unlock;
+    gboolean locked_out;
+    guint64 lockout_remaining_seconds;
+    gboolean screensaver_proxy_pending;
+    gboolean lockout_query_pending;
+    gboolean start_unlock_pending;
+    gboolean unlock_check_pending;
 
     gchar *session_id;
 
@@ -36,6 +47,9 @@ typedef struct {
 
 static void
 setup_dbus_connection(BiometricSession *session);
+
+static void
+refresh_lockout_state(BiometricSession *session);
 
 static gboolean
 screen_is_on(BiometricSession *session)
@@ -451,6 +465,9 @@ face_agent_should_be_held(BiometricSession *session)
     if (!phosh_requires_unlock(session))
         return FALSE;
 
+    if (session->locked_out)
+        return FALSE;
+
     return !screen_is_on(session) || is_screen_locked(session);
 }
 
@@ -480,7 +497,7 @@ stop_all_biometrics(BiometricSession *session)
 }
 
 static void
-maybe_unlock_now(BiometricSession *session)
+perform_biometric_unlock(BiometricSession *session)
 {
     gboolean keyring_locked = FALSE;
     gboolean screen_locked = FALSE;
@@ -498,6 +515,13 @@ maybe_unlock_now(BiometricSession *session)
     if (session->unlocked_this_attempt)
         return;
 
+    if (session->locked_out) {
+        g_debug("Phosh lockout active, ignoring biometric unlock success");
+        stop_all_biometrics(session);
+        update_face_agent_policy(session);
+        return;
+    }
+
     keyring_locked = is_keyring_locked(session);
     screen_locked = is_screen_locked(session);
 
@@ -508,6 +532,26 @@ maybe_unlock_now(BiometricSession *session)
         stop_all_biometrics(session);
         update_face_agent_policy(session);
     }
+}
+
+static void
+maybe_unlock_now(BiometricSession *session)
+{
+    if (!session)
+        return;
+
+    if (!phosh_requires_unlock(session)) {
+        g_debug("Phosh require-unlock is false, ignoring biometric unlock success");
+        stop_all_biometrics(session);
+        update_face_agent_policy(session);
+        return;
+    }
+
+    if (session->unlocked_this_attempt)
+        return;
+
+    session->unlock_check_pending = TRUE;
+    refresh_lockout_state(session);
 }
 
 static void
@@ -567,7 +611,7 @@ on_face_success(gpointer user_data)
 }
 
 static void
-start_unlock_attempt(BiometricSession *session)
+perform_start_unlock_attempt(BiometricSession *session)
 {
     gboolean fp_ok = FALSE;
     gboolean face_ok = FALSE;
@@ -577,6 +621,13 @@ start_unlock_attempt(BiometricSession *session)
 
     if (!phosh_requires_unlock(session)) {
         g_debug("Phosh require-unlock is false, not starting biometric unlock attempt");
+        stop_all_biometrics(session);
+        update_face_agent_policy(session);
+        return;
+    }
+
+    if (session->locked_out) {
+        g_debug("Phosh lockout active, not starting biometric unlock attempt");
         stop_all_biometrics(session);
         update_face_agent_policy(session);
         return;
@@ -615,6 +666,203 @@ start_unlock_attempt(BiometricSession *session)
         session->unlock_in_progress = FALSE;
         session->unlocked_this_attempt = FALSE;
     }
+}
+
+static void
+start_unlock_attempt(BiometricSession *session)
+{
+    if (!session)
+        return;
+
+    if (!phosh_requires_unlock(session)) {
+        g_debug("Phosh require-unlock is false, not starting biometric unlock attempt");
+        stop_all_biometrics(session);
+        update_face_agent_policy(session);
+        return;
+    }
+
+    session->start_unlock_pending = TRUE;
+    refresh_lockout_state(session);
+}
+
+static void
+update_lockout_state(BiometricSession *session,
+                     gboolean locked_out,
+                     guint64 remaining_seconds)
+{
+    gboolean was_locked_out;
+
+    if (!session)
+        return;
+
+    was_locked_out = session->locked_out;
+    session->locked_out = locked_out;
+    session->lockout_remaining_seconds = remaining_seconds;
+
+    if (was_locked_out == locked_out) {
+        if (locked_out)
+            g_debug("Phosh lockout active, remaining: %" G_GUINT64_FORMAT "s", remaining_seconds);
+        return;
+    }
+
+    if (locked_out) {
+        g_debug("Phosh lockout started, remaining: %" G_GUINT64_FORMAT "s", remaining_seconds);
+        stop_all_biometrics(session);
+        update_face_agent_policy(session);
+        return;
+    }
+
+    g_debug("Phosh lockout cleared");
+    update_face_agent_policy(session);
+    if (phosh_requires_unlock(session) && screen_is_on(session) && is_screen_locked(session)) {
+        g_debug("Screen still locked after lockout expiry, restarting biometric unlock");
+        start_unlock_attempt(session);
+    }
+}
+
+static void
+apply_pending_lockout_actions(BiometricSession *session)
+{
+    gboolean start_pending;
+    gboolean unlock_pending;
+
+    if (!session)
+        return;
+
+    start_pending = session->start_unlock_pending;
+    unlock_pending = session->unlock_check_pending;
+    session->start_unlock_pending = FALSE;
+    session->unlock_check_pending = FALSE;
+
+    if (unlock_pending) {
+        perform_biometric_unlock(session);
+        return;
+    }
+
+    if (start_pending)
+        perform_start_unlock_attempt(session);
+}
+
+static void
+on_lockout_signal(GDBusProxy *proxy,
+                  const gchar *sender_name,
+                  const gchar *signal_name,
+                  GVariant *parameters,
+                  gpointer user_data)
+{
+    BiometricSession *session = user_data;
+    gboolean locked_out = FALSE;
+    guint64 remaining_seconds = 0;
+
+    (void)proxy;
+    (void)sender_name;
+
+    if (!session || g_strcmp0(signal_name, "LockoutChanged") != 0)
+        return;
+
+    g_variant_get(parameters, "(bt)", &locked_out, &remaining_seconds);
+    update_lockout_state(session, locked_out, remaining_seconds);
+}
+
+static void
+on_lockout_state_ready(GObject *source_object,
+                       GAsyncResult *res,
+                       gpointer user_data)
+{
+    BiometricSession *session = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GVariant) result = NULL;
+    gboolean locked_out = FALSE;
+    guint64 remaining_seconds = 0;
+
+    session->lockout_query_pending = FALSE;
+
+    result = g_dbus_proxy_call_finish(G_DBUS_PROXY(source_object), res, &error);
+    if (error) {
+        g_debug("Failed to query Phosh lockout state: %s", error->message);
+    } else if (result) {
+        g_variant_get(result, "(bt)", &locked_out, &remaining_seconds);
+        update_lockout_state(session, locked_out, remaining_seconds);
+    } else {
+        g_debug("Empty reply from Phosh GetLockoutState");
+    }
+
+    apply_pending_lockout_actions(session);
+}
+
+static void
+query_lockout_state(BiometricSession *session)
+{
+    if (!session || !session->screensaver_proxy || session->lockout_query_pending)
+        return;
+
+    session->lockout_query_pending = TRUE;
+    g_dbus_proxy_call(session->screensaver_proxy,
+                      "GetLockoutState",
+                      NULL,
+                      G_DBUS_CALL_FLAGS_NONE,
+                      2000,
+                      NULL,
+                      on_lockout_state_ready,
+                      session);
+}
+
+static void
+on_screensaver_proxy_ready(GObject *source_object,
+                           GAsyncResult *res,
+                           gpointer user_data)
+{
+    BiometricSession *session = user_data;
+    g_autoptr(GError) error = NULL;
+
+    session->screensaver_proxy_pending = FALSE;
+    session->screensaver_proxy = g_dbus_proxy_new_for_bus_finish(res, &error);
+    if (!session->screensaver_proxy) {
+        g_debug("Failed to create Phosh lockout proxy: %s",
+                error ? error->message : "unknown error");
+        apply_pending_lockout_actions(session);
+        return;
+    }
+
+    g_signal_connect(session->screensaver_proxy,
+                     "g-signal",
+                     G_CALLBACK(on_lockout_signal),
+                     session);
+    query_lockout_state(session);
+}
+
+static void
+setup_screensaver_proxy(BiometricSession *session)
+{
+    if (!session || session->screensaver_proxy || session->screensaver_proxy_pending)
+        return;
+
+    session->screensaver_proxy_pending = TRUE;
+    g_dbus_proxy_new_for_bus(
+        G_BUS_TYPE_SESSION,
+        G_DBUS_PROXY_FLAGS_NONE,
+        NULL,
+        GNOME_SCREENSAVER_BUS_NAME,
+        GNOME_SCREENSAVER_OBJECT_PATH,
+        GNOME_SCREENSAVER_INTERFACE,
+        NULL,
+        on_screensaver_proxy_ready,
+        session
+    );
+}
+
+static void
+refresh_lockout_state(BiometricSession *session)
+{
+    if (!session)
+        return;
+
+    if (session->screensaver_proxy) {
+        query_lockout_state(session);
+        return;
+    }
+
+    setup_screensaver_proxy(session);
 }
 
 static void
@@ -955,6 +1203,7 @@ main(void)
     session->session_id = get_session_id(session);
 
     setup_dbus_connection(session);
+    refresh_lockout_state(session);
 
     g_debug("Initial listener setup complete for session: %s", session->session_id);
 
@@ -982,6 +1231,9 @@ main(void)
 
     if (session->connection)
         g_object_unref(session->connection);
+
+    if (session->screensaver_proxy)
+        g_object_unref(session->screensaver_proxy);
 
     if (session->logind)
         logind_monitor_free(session->logind);
