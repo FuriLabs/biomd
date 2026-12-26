@@ -9,6 +9,7 @@ typedef struct {
     guint biomd_registration_id;
     guint fingerprint_registration_id;
     guint face_registration_id;
+    KeystoreSecret *keystore_secret;
 } BiomService;
 
 BiomService *service_state = NULL;
@@ -21,6 +22,7 @@ biomd_init(GDBusConnection *connection, GError **error)
     service_state->fingerprint_registration_id = 0;
     service_state->face_registration_id = 0;
 
+    service_state->keystore_secret = keystore_secret_new();
     manager_init(connection);
     fingerprint_init(connection);
     face_init(connection);
@@ -89,6 +91,7 @@ biomd_cleanup(GDBusConnection *connection)
     manager_cleanup(connection);
     fingerprint_cleanup(connection);
     face_cleanup(connection);
+    keystore_secret_free(service_state->keystore_secret);
 
     g_free(service_state);
     service_state = NULL;

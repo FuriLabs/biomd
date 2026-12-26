@@ -13,5 +13,6 @@
 #include "manager.h"
 #include "fingerprint.h"
 #include "face.h"
+#include "keystore_secret.h"
 
 #endif /* BIOMD_H */
