@@ -42,6 +42,7 @@ SOURCES = src/biomd.c \
           src/gatekeeper.c \
           src/gatekeeper_aidl.c \
           src/gatekeeper_hidl.c \
+          src/keystore_secret.c \
           src/database.c \
           src/fpd_compat.c \
           src/face.c \
