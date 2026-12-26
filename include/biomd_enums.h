@@ -45,6 +45,15 @@ typedef enum {
 } BiometricAcquisition;
 
 /**
+ * Kind of fingerprint sensor
+ */
+typedef enum {
+    SENSOR_UNKNOWN = 0,                 /**< Not under the display, or the HAL does not tell */
+    SENSOR_UNDER_SCREEN_OPTICAL = 1,    /**< Optical sensor under the display */
+    SENSOR_UNDER_SCREEN_ULTRASONIC = 2  /**< Ultrasonic sensor under the display */
+} FingerprintSensorType;
+
+/**
  * Face frame pixel format
  */
 typedef enum {

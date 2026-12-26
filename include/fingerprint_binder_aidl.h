@@ -9,6 +9,7 @@
 
 #include <glib.h>
 #include <gio/gio.h>
+#include "biomd_enums.h"
 #include "fingerprint_hidl_backend.h"
 
 typedef struct _BiomFingerprintAidl BiomFingerprintAidl;
@@ -133,5 +134,27 @@ fingerprint_aidl_remove_fingerprint(BiomFingerprintAidl *aidl, guint32 finger_id
  */
 void
 fingerprint_aidl_cleanup(BiomFingerprintAidl *aidl);
+
+/**
+ * What kind of sensor it is
+ *
+ * @param aidl The fingerprint AIDL instance
+ * @return SENSOR_UNKNOWN if it is not under the display
+ */
+FingerprintSensorType
+fingerprint_aidl_get_sensor_type(const BiomFingerprintAidl *aidl);
+
+/**
+ * Where an under-display sensor is
+ *
+ * @param aidl The fingerprint AIDL instance
+ * @param x Out: centre in display pixels
+ * @param y Out: centre in display pixels
+ * @param radius Out: radius in display pixels
+ * @return FALSE for any other sensor
+ */
+gboolean
+fingerprint_aidl_get_sensor_location(const BiomFingerprintAidl *aidl,
+                                     gint32 *x, gint32 *y, gint32 *radius);
 
 #endif // FINGERPRINT_BINDER_AIDL_H

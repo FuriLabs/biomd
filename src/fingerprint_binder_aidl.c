@@ -46,6 +46,10 @@ enum SessionAidlFunctions {
     SESSION_CLOSE,                                          /* 11 */
 };
 
+/* android.hardware.biometrics.fingerprint.FingerprintSensorType */
+#define AIDL_SENSOR_UNDER_DISPLAY_ULTRASONIC    2
+#define AIDL_SENSOR_UNDER_DISPLAY_OPTICAL       3
+
 /* android.hardware.biometrics.common.ICancellationSignal */
 enum CancellationAidlFunctions {
     CANCELLATION_CANCEL = GBINDER_FIRST_CALL_TRANSACTION,   /* 1 */
@@ -121,6 +125,10 @@ struct _BiomFingerprintAidl {
     Gatekeeper* gatekeeper;
 
     gint32 sensor_id;
+    gint32 sensor_type;
+    gint32 sensor_x;
+    gint32 sensor_y;
+    gint32 sensor_radius;
     gboolean available;
 
     /* enrollment in progress, waiting for onChallengeGenerated */
@@ -569,52 +577,82 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
         (gbinder_local_object_new_reply(obj), 0) : NULL;
 }
 
-/* only reads the sensor id of the first SensorProps.commonProps */
-static gint32
-fingerprint_aidl_get_sensor_id(BiomFingerprintAidl* self)
+/* SensorLocation { int displayId; int sensorLocationX; int sensorLocationY;
+ *                  int sensorRadius; ... } */
+static gboolean
+fingerprint_aidl_read_sensor_location(BiomFingerprintAidl* self, GBinderReader* props)
+{
+    GBinderReader location;
+    gboolean non_null = FALSE;
+    gint32 display_id, x, y, radius;
+
+    if (!gbinder_reader_start_parcelable(props, &location, &non_null))
+        return FALSE;
+
+    /* keep the first one */
+    if (non_null &&
+        gbinder_reader_read_int32(&location, &display_id) &&
+        gbinder_reader_read_int32(&location, &x) &&
+        gbinder_reader_read_int32(&location, &y) &&
+        gbinder_reader_read_int32(&location, &radius) &&
+        !self->sensor_radius) {
+        self->sensor_x = x;
+        self->sensor_y = y;
+        self->sensor_radius = radius;
+    }
+
+    gbinder_reader_finish_parcelable(&location);
+    return TRUE;
+}
+
+/*
+ * SensorProps { CommonProps commonProps; FingerprintSensorType sensorType;
+ *               SensorLocation[] sensorLocations; ... },
+ * CommonProps { int sensorId; ... }. Only the first sensor is used.
+ */
+static void
+fingerprint_aidl_read_sensor_props(BiomFingerprintAidl* self)
 {
     GBinderLocalRequest* req;
     GBinderRemoteReply* reply;
-    GBinderReader reader;
+    GBinderReader reader, props, common;
     int status = GBINDER_STATUS_FAILED;
-    gint32 sensor_id = 0;
-    gint32 count = 0;
+    gboolean non_null = FALSE;
+    gboolean found = FALSE;
+    gint32 count = 0, locations = 0;
 
     req = gbinder_client_new_request2(self->fingerprint_client, FP_GET_SENSOR_PROPS);
     reply = gbinder_client_transact_sync_reply(self->fingerprint_client,
                                                 FP_GET_SENSOR_PROPS, req, &status);
 
-    if (aidl_reply_ok(reply, status, &reader, "IFingerprint::getSensorProps")) {
-        GBinderReader props, common;
-        gboolean non_null = FALSE;
-        gboolean found = FALSE;
-
-        /* SensorProps[], whose first field is CommonProps commonProps,
-         * whose first field is int sensorId */
-        if (gbinder_reader_read_int32(&reader, &count) && count > 0 &&
-            gbinder_reader_start_parcelable(&reader, &props, &non_null)) {
-            if (non_null && gbinder_reader_start_parcelable(&props, &common, &non_null)) {
-                found = non_null && gbinder_reader_read_int32(&common, &sensor_id);
-                gbinder_reader_finish_parcelable(&common);
-            }
-            gbinder_reader_finish_parcelable(&props);
+    if (aidl_reply_ok(reply, status, &reader, "IFingerprint::getSensorProps") &&
+        gbinder_reader_read_int32(&reader, &count) && count > 0 &&
+        gbinder_reader_start_parcelable(&reader, &props, &non_null)) {
+        if (non_null && gbinder_reader_start_parcelable(&props, &common, &non_null)) {
+            found = non_null && gbinder_reader_read_int32(&common, &self->sensor_id);
+            gbinder_reader_finish_parcelable(&common);
         }
 
-        if (found) {
-            g_debug("IFingerprint::getSensorProps reported %d sensor(s), first id %d",
-                    count, sensor_id);
-        } else {
-            g_warning("Could not read a sensor id out of getSensorProps, assuming 0");
-            sensor_id = 0;
+        if (found &&
+            gbinder_reader_read_int32(&props, &self->sensor_type) &&
+            gbinder_reader_read_int32(&props, &locations)) {
+            while (locations > 0 && fingerprint_aidl_read_sensor_location(self, &props))
+                locations--;
         }
+
+        gbinder_reader_finish_parcelable(&props);
+    }
+
+    if (found) {
+        g_debug("Fingerprint sensor %d: type %d at %d,%d radius %d", self->sensor_id,
+                self->sensor_type, self->sensor_x, self->sensor_y, self->sensor_radius);
     } else {
-        g_warning("IFingerprint::getSensorProps failed, assuming sensor id 0");
+        g_warning("Could not read a sensor id out of getSensorProps, assuming 0");
+        self->sensor_id = 0;
     }
 
     gbinder_remote_reply_unref(reply);
     gbinder_local_request_unref(req);
-
-    return sensor_id;
 }
 
 static gboolean
@@ -702,7 +740,7 @@ fingerprint_aidl_init(const FingerprintAidlCallbacks* callbacks, gpointer user_d
     }
     gbinder_local_object_set_stability(self->session_callback, GBINDER_STABILITY_VINTF);
 
-    self->sensor_id = fingerprint_aidl_get_sensor_id(self);
+    fingerprint_aidl_read_sensor_props(self);
 
     if (!fingerprint_aidl_create_session(self)) {
         g_warning("Failed to open an AIDL fingerprint session");
@@ -882,6 +920,35 @@ fingerprint_aidl_remove_fingerprint(BiomFingerprintAidl* self, guint32 finger_id
 
     return aidl_call_void(self->session_client, SESSION_REMOVE_ENROLLMENTS,
                           req, "ISession::removeEnrollments");
+}
+
+FingerprintSensorType
+fingerprint_aidl_get_sensor_type(const BiomFingerprintAidl* self)
+{
+    if (!self)
+        return SENSOR_UNKNOWN;
+
+    switch (self->sensor_type) {
+    case AIDL_SENSOR_UNDER_DISPLAY_OPTICAL:
+        return SENSOR_UNDER_SCREEN_OPTICAL;
+    case AIDL_SENSOR_UNDER_DISPLAY_ULTRASONIC:
+        return SENSOR_UNDER_SCREEN_ULTRASONIC;
+    default:
+        return SENSOR_UNKNOWN;
+    }
+}
+
+gboolean
+fingerprint_aidl_get_sensor_location(const BiomFingerprintAidl* self,
+                                     gint32* x, gint32* y, gint32* radius)
+{
+    if (fingerprint_aidl_get_sensor_type(self) == SENSOR_UNKNOWN || self->sensor_radius <= 0)
+        return FALSE;
+
+    *x = self->sensor_x;
+    *y = self->sensor_y;
+    *radius = self->sensor_radius;
+    return TRUE;
 }
 
 void

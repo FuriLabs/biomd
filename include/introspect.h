@@ -54,6 +54,8 @@ static const gchar fingerprint_introspection_xml[] =
   "    <property name='AcquisitionInfo' type='i' access='read'/>"
   "    <property name='HardwareAvailable' type='b' access='read'/>"
   "    <property name='ValidFingerNames' type='as' access='read'/>"
+  "    <property name='SensorType' type='i' access='read'/>"
+  "    <property name='SensorLocation' type='(iii)' access='read'/>"
   "    <signal name='StateChanged'>"
   "      <arg type='i' name='state'/>"
   "    </signal>"

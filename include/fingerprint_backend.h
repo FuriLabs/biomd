@@ -7,6 +7,7 @@
 #define FINGERPRINT_BACKEND_H
 
 #include <glib.h>
+#include "biomd_enums.h"
 
 typedef struct _FingerprintBackend FingerprintBackend;
 
@@ -121,6 +122,24 @@ typedef struct {
     * @param self The backend instance
     */
    void (*cleanup)(FingerprintBackend *self);
+
+   /**
+    * Get the kind of sensor
+    * @param self The backend instance
+    * @return SENSOR_UNKNOWN if it is not under the display
+    */
+   FingerprintSensorType (*get_sensor_type)(FingerprintBackend *self);
+
+   /**
+    * Get the location of an under-display sensor
+    * @param self The backend instance
+    * @param x Out: centre in display pixels
+    * @param y Out: centre in display pixels
+    * @param radius Out: radius in display pixels
+    * @return TRUE for an under-display sensor, FALSE for any other
+    */
+   gboolean (*get_sensor_location)(FingerprintBackend *self,
+                                   gint32 *x, gint32 *y, gint32 *radius);
 } FingerprintBackendVTable;
 
 struct _FingerprintBackend {
@@ -227,6 +246,36 @@ fingerprint_backend_remove_fingerprint(FingerprintBackend *backend, guint32 fing
    g_return_val_if_fail(backend != NULL, FALSE);
    g_return_val_if_fail(backend->vtable.remove_fingerprint != NULL, FALSE);
    return backend->vtable.remove_fingerprint(backend, finger_id);
+}
+
+/**
+* Get the kind of sensor
+* @param backend The backend instance
+* @return SENSOR_UNKNOWN if it is not under the display
+*/
+static inline FingerprintSensorType
+fingerprint_backend_get_sensor_type(FingerprintBackend *backend)
+{
+   g_return_val_if_fail(backend != NULL, SENSOR_UNKNOWN);
+   g_return_val_if_fail(backend->vtable.get_sensor_type != NULL, SENSOR_UNKNOWN);
+   return backend->vtable.get_sensor_type(backend);
+}
+
+/**
+* Get the location of an under-display sensor
+* @param backend The backend instance
+* @param x Out: centre in display pixels
+* @param y Out: centre in display pixels
+* @param radius Out: radius in display pixels
+* @return TRUE for an under-display sensor, FALSE for any other
+*/
+static inline gboolean
+fingerprint_backend_get_sensor_location(FingerprintBackend *backend, gint32 *x,
+                                        gint32 *y, gint32 *radius)
+{
+   g_return_val_if_fail(backend != NULL, FALSE);
+   g_return_val_if_fail(backend->vtable.get_sensor_location != NULL, FALSE);
+   return backend->vtable.get_sensor_location(backend, x, y, radius);
 }
 
 /**

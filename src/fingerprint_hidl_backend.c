@@ -102,6 +102,24 @@ hidl_remove_fingerprint(FingerprintBackend *self, guint32 finger_id)
     return data && data->hidl && fingerprint_hidl_remove_fingerprint(data->hidl, finger_id);
 }
 
+/* under-display sensors are not supported with HIDL */
+static FingerprintSensorType
+hidl_get_sensor_type(FingerprintBackend *self)
+{
+    (void) self;
+    return SENSOR_UNKNOWN;
+}
+
+static gboolean
+hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 *radius)
+{
+    (void) self;
+    (void) x;
+    (void) y;
+    (void) radius;
+    return FALSE;
+}
+
 static void
 hidl_cleanup(FingerprintBackend *self)
 {
@@ -124,7 +142,9 @@ fingerprint_hidl_backend_new(FingerprintBackendCallbacks callbacks)
         .perform_authentication = hidl_perform_authentication,
         .cancel_operation = hidl_cancel_operation,
         .remove_fingerprint = hidl_remove_fingerprint,
-        .cleanup = hidl_cleanup
+        .cleanup = hidl_cleanup,
+        .get_sensor_type = hidl_get_sensor_type,
+        .get_sensor_location = hidl_get_sensor_location
     };
 
     FingerprintBackend *backend = fingerprint_backend_new(vtable, callbacks);

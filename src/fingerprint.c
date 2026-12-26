@@ -738,6 +738,20 @@ handle_fingerprint_get_property(GDBusConnection *connection,
         return g_variant_new_int32(self->acquisition_info);
     } else if (g_strcmp0(property_name, "HardwareAvailable") == 0) {
         return g_variant_new_boolean(self->backend_available);
+    } else if (g_strcmp0(property_name, "SensorType") == 0) {
+        FingerprintSensorType type = SENSOR_UNKNOWN;
+
+        if (self->backend_available)
+            type = fingerprint_backend_get_sensor_type(self->backend);
+
+        return g_variant_new_int32(type);
+    } else if (g_strcmp0(property_name, "SensorLocation") == 0) {
+        gint32 x = -1, y = -1, radius = 0;
+
+        if (self->backend_available)
+            fingerprint_backend_get_sensor_location(self->backend, &x, &y, &radius);
+
+        return g_variant_new("(iii)", x, y, radius);
     } else if (g_strcmp0(property_name, "ValidFingerNames") == 0) {
         GVariantBuilder builder;
         g_variant_builder_init(&builder, G_VARIANT_TYPE("as"));
