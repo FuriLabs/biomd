@@ -4,7 +4,8 @@
  */
 
 #include "fingerprint_binder_hidl.h"
-#include <sys/stat.h>
+#include "gatekeeper.h"
+#include <string.h>
 #include <gbinder.h>
 
 #define FP_IFACE_PREFIX                  "android.hardware.biometrics.fingerprint@"
@@ -12,11 +13,6 @@
 #define FP                               FP_IFACE("IBiometricsFingerprint")
 #define FP_CLIENT_CALLBACK               FP_IFACE("IBiometricsFingerprintClientCallback")
 #define FP_SERVICE                       FP "/default"
-
-#define GK_IFACE_PREFIX                  "android.hardware.gatekeeper@"
-#define GK_IFACE(x)                      GK_IFACE_PREFIX "1.0::" x
-#define GK                               GK_IFACE("IGatekeeper")
-#define GK_SERVICE                       GK "/default"
 
 #define HWBINDER_DEVICE                  "/dev/hwbinder"
 
@@ -44,14 +40,6 @@ enum FingerprintCallbacks {
     FP_CALLBACK_ENUMERATE = 6,
 };
 
-enum GatekeeperFunctions {
-    /* android.hardware.gatekeeper@1.0::IGatekeeper */
-    GK_ENROLL = 1,
-    GK_VERIFY = 2,
-    GK_DELETE_USER = 3,
-    GK_DELETE_ALL_USERS = 4,
-};
-
 typedef enum {
     FINGERPRINT_STATUS_UNKNOWN = 1,
     FINGERPRINT_STATUS_OK = 0,
@@ -68,18 +56,11 @@ typedef enum {
     FINGERPRINT_STATUS_ETIMEDOUT = -110,
 } RequestStatus;
 
-typedef struct gatekeeper_response {
-    guint32 code GBINDER_ALIGNED(4);
-    guint32 timeout GBINDER_ALIGNED(4);
-    GBinderHidlVec data GBINDER_ALIGNED(8);
-} GatekeeperResponse;
-
 struct _BiomFingerprintHidl {
     GBinderClient* fingerprint_client;
     GBinderRemoteObject* fingerprint_remote;
     GBinderLocalObject* fingerprint_callback;
-    GBinderClient* gatekeeper_client;
-    GBinderRemoteObject* gatekeeper_remote;
+    Gatekeeper* gatekeeper;
     GBinderServiceManager* sm;
 
     guint64 device_id;
@@ -673,316 +654,11 @@ fingerprint_hidl_client_callback(GBinderLocalObject* obj, GBinderRemoteRequest* 
         (gbinder_local_object_new_reply(obj), 0) : NULL;
 }
 
-static gboolean
-fingerprint_hidl_gatekeeper_save_blob_to_file(const char* filename, const void* data, guint32 size, guint32 mode)
-{
-    FILE* fp;
-    gboolean success = FALSE;
-
-    char* full_path = g_strdup_printf("/var/lib/biomd/%s", filename);
-    char* tmp_filename = g_strdup_printf("%s.tmp", full_path);
-
-    struct stat st = {0};
-    if (stat("/var/lib/biomd", &st) == -1) {
-        if (mkdir("/var/lib/biomd", 0700) == -1) {
-            g_warning("Failed to create directory /var/lib/biomd");
-            g_free(full_path);
-            g_free(tmp_filename);
-            return FALSE;
-        }
-    }
-
-    fp = fopen(tmp_filename, "wb");
-    if (fp) {
-        if (fwrite(data, 1, size, fp) == size) {
-            fclose(fp);
-            if (chmod(tmp_filename, mode) == 0 && rename(tmp_filename, full_path) == 0)
-                success = TRUE;
-        } else {
-            fclose(fp);
-        }
-    }
-
-    if (!success)
-        unlink(tmp_filename);
-
-    g_free(full_path);
-    g_free(tmp_filename);
-    return success;
-}
-
-static gboolean
-fingerprint_hidl_gatekeeper_load_handle_file(guint32 uid, void** handle, guint32* handle_size)
-{
-    FILE* fp;
-    gboolean success = FALSE;
-
-    char* filename = g_strdup_printf("handle-%u.blob", uid);
-    char* full_path = g_strdup_printf("/var/lib/biomd/%s", filename);
-
-    *handle = NULL;
-    *handle_size = 0;
-
-    fp = fopen(full_path, "rb");
-    if (fp) {
-        fseek(fp, 0, SEEK_END);
-        *handle_size = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-
-        if (*handle_size > 0) {
-            *handle = g_malloc(*handle_size);
-            if (*handle) {
-                if (fread(*handle, 1, *handle_size, fp) == *handle_size) {
-                    success = TRUE;
-                } else {
-                    g_free(*handle);
-                    *handle = NULL;
-                    *handle_size = 0;
-                }
-            }
-        }
-        fclose(fp);
-    } else {
-        g_debug("Failed to open handle file: %s", full_path);
-    }
-
-    g_free(filename);
-    g_free(full_path);
-    return success;
-}
-
-/* get the gatekeeper service again if the HAL was restarted */
-static gboolean
-fingerprint_hidl_gatekeeper_connect(BiomFingerprintHidl* self)
-{
-    GBinderRemoteObject* remote;
-    GBinderClient* client;
-
-    if (self->gatekeeper_client && self->gatekeeper_remote &&
-        !gbinder_remote_object_is_dead(self->gatekeeper_remote))
-        return TRUE;
-
-    g_message("Gatekeeper service went away, connecting again");
-
-    /* autoreleased, take our own reference */
-    remote = gbinder_remote_object_ref(gbinder_servicemanager_get_service_sync(self->sm, GK_SERVICE, NULL));
-    if (!remote) {
-        g_debug("Failed to get gatekeeper remote service");
-        return FALSE;
-    }
-
-    client = gbinder_client_new(remote, GK);
-    if (!client) {
-        g_debug("Failed to create gatekeeper client");
-        gbinder_remote_object_unref(remote);
-        return FALSE;
-    }
-
-    gbinder_client_unref(self->gatekeeper_client);
-    gbinder_remote_object_unref(self->gatekeeper_remote);
-    self->gatekeeper_remote = remote;
-    self->gatekeeper_client = client;
-    return TRUE;
-}
-
-char*
-fingerprint_hidl_gatekeeper_enroll(BiomFingerprintHidl* self, guint32 uid, const char* password)
-{
-    const gint gk_code = GK_ENROLL;
-    GBinderLocalRequest* req;
-    GBinderWriter writer;
-    GBinderReader reader;
-    GBinderRemoteReply* reply;
-    const GatekeeperResponse* gatekeeper_response;
-    gint32 status;
-    void* crypto_blob = NULL;
-    guint32 crypto_blob_size = 0;
-    gboolean success = FALSE;
-    char* filename = NULL;
-
-    if (!self || !self->gatekeeper_client) {
-        g_warning("Invalid parameters in fingerprint_hidl_gk_enroll");
-        return NULL;
-    }
-
-    /* enroll(uint32_t uid,
-     *        vec<uint8_t> currentPasswordHandle,
-     *        vec<uint8_t> currentPassword,
-     *        vec<uint8_t> desiredPassword)
-     *     generates (GatekeeperResponse response); */
-    req = gbinder_client_new_request(self->gatekeeper_client);
-    gbinder_local_request_init_writer(req, &writer);
-    gbinder_writer_append_int32(&writer, uid);
-    gbinder_writer_append_hidl_vec(&writer, NULL, 0, 0);
-    gbinder_writer_append_hidl_vec(&writer, NULL, 0, 0);
-    gbinder_writer_append_hidl_vec(&writer, password, strlen(password), 1);
-
-    reply = gbinder_client_transact_sync_reply(self->gatekeeper_client, gk_code, req, &status);
-
-    if (reply && status == 0) {
-        gbinder_remote_reply_init_reader(reply, &reader);
-        gbinder_reader_read_int32(&reader, &status);
-        g_debug("Gatekeeper enroll status %d", status);
-
-        gatekeeper_response = gbinder_reader_read_hidl_struct(&reader, GatekeeperResponse);
-        if (gatekeeper_response) {
-            g_debug("Gatekeeper enroll timeout: %d, gatekeeper status code: %d", gatekeeper_response->timeout, gatekeeper_response->code);
-
-            if (gatekeeper_response->data.count > 0 && gatekeeper_response->data.data.ptr) {
-                crypto_blob = g_memdup2(gatekeeper_response->data.data.ptr, gatekeeper_response->data.count);
-                crypto_blob_size = gatekeeper_response->data.count;
-
-                filename = g_strdup_printf("handle-%u.blob", uid);
-
-                if (crypto_blob && filename) {
-                    if (fingerprint_hidl_gatekeeper_save_blob_to_file(filename, crypto_blob, crypto_blob_size, 0600))
-                        success = TRUE;
-                    else
-                        g_warning("Could not save password handle");
-                }
-                g_free(filename);
-            } else {
-                g_warning("Empty or invalid gatekeeper response data");
-            }
-        } else {
-            g_warning("Could not read gatekeeper response");
-        }
-    } else {
-        g_warning("Gatekeeper transaction failed");
-    }
-
-    gbinder_local_request_unref(req);
-    gbinder_remote_reply_unref(reply);
-
-    if (!success) {
-        g_warning("Gatekeeper enroll failed");
-        g_free(crypto_blob);
-        return NULL;
-    }
-
-    return crypto_blob;
-}
-
-static gboolean
-fingerprint_hidl_gatekeeper_verify(BiomFingerprintHidl* self, guint32 uid, guint64 challenge,
-                                   void* handle, guint32 handle_size, const char* password, void* auth_token)
-{
-    const gint gk_code = GK_VERIFY;
-    GBinderLocalRequest* req;
-    GBinderWriter writer;
-    GBinderReader reader;
-    GBinderRemoteReply* reply;
-    const GatekeeperResponse* gatekeeper_response;
-    gint32 status;
-    gboolean success = FALSE;
-
-    /* verify(uint32_t uid, uint64_t challenge,
-     *        vec<uint8_t> enrolledPasswordHandle,
-     *        vec<uint8_t> providedPassword)
-     *     generates (GatekeeperResponse response); */
-    req = gbinder_client_new_request(self->gatekeeper_client);
-    if (!req) {
-        g_warning("Failed to allocate gatekeeper binder request");
-        return FALSE;
-    }
-
-    gbinder_local_request_init_writer(req, &writer);
-    gbinder_writer_append_int32(&writer, uid);
-    gbinder_writer_append_int64(&writer, challenge);
-    gbinder_writer_append_hidl_vec(&writer, handle, handle_size, 1);
-    gbinder_writer_append_hidl_vec(&writer, password, strlen(password), 1);
-
-    reply = gbinder_client_transact_sync_reply(self->gatekeeper_client, gk_code, req, &status);
-
-    if (!reply || status != 0) {
-        g_warning("Gatekeeper verify transaction failed");
-        goto cleanup;
-    }
-
-    gbinder_remote_reply_init_reader(reply, &reader);
-    gbinder_reader_read_int32(&reader, &status);
-
-    g_debug("Gatekeeper verify status %d", status);
-
-    if (status != 0) {
-        g_warning("Gatekeeper transaction returned non-zero status");
-        goto cleanup;
-    }
-
-    gatekeeper_response = gbinder_reader_read_hidl_struct(&reader, GatekeeperResponse);
-    if (!gatekeeper_response) {
-        g_warning("Could not read gatekeeper response");
-        goto cleanup;
-    }
-
-    g_debug("Gatekeeper verify timeout: %d, gatekeeper status code: %d", gatekeeper_response->timeout, gatekeeper_response->code);
-
-    /* hw_auth_token_t must be 69 bytes long */
-    if (auth_token && gatekeeper_response->data.count == 69) {
-        memcpy(auth_token, gatekeeper_response->data.data.ptr, 69);
-        success = TRUE;
-    } else if (gatekeeper_response->data.count != 69) {
-        g_warning("Gatekeeper verify returned something which doesn't look like an hw_auth_token_t");
-    }
-
-cleanup:
-    gbinder_local_request_unref(req);
-    gbinder_remote_reply_unref(reply);
-    return success;
-}
-
-static gboolean
-fingerprint_hidl_gatekeeper_delete_user(BiomFingerprintHidl* self, guint32 uid)
-{
-    const gint gk_code = GK_DELETE_USER;
-    GBinderLocalRequest* req;
-    GBinderWriter writer;
-    GBinderReader reader;
-    GBinderRemoteReply* reply;
-    const GatekeeperResponse* gatekeeper_response;
-    gint32 status = -1;
-    gboolean success = FALSE;
-
-    /* deleteUser(uint32_t uid)
-     *     generates (GatekeeperResponse response); */
-    req = gbinder_client_new_request(self->gatekeeper_client);
-    gbinder_local_request_init_writer(req, &writer);
-    gbinder_writer_append_int32(&writer, uid);
-
-    reply = gbinder_client_transact_sync_reply(self->gatekeeper_client, gk_code, req, &status);
-    if (!reply || status != 0) {
-        g_warning("Gatekeeper delete user transaction failed: %d", status);
-        goto cleanup;
-    }
-
-    gbinder_remote_reply_init_reader(reply, &reader);
-    if (!gbinder_reader_read_int32(&reader, &status) || status != 0) {
-        g_warning("Gatekeeper delete user returned status %d", status);
-        goto cleanup;
-    }
-
-    gatekeeper_response = gbinder_reader_read_hidl_struct(&reader, GatekeeperResponse);
-    if (!gatekeeper_response) {
-        g_warning("Could not read gatekeeper delete user response");
-        goto cleanup;
-    }
-
-    g_debug("Gatekeeper delete user timeout: %u, gatekeeper status code: %d",
-            gatekeeper_response->timeout, (gint32) gatekeeper_response->code);
-    success = ((gint32) gatekeeper_response->code >= 0);
-
-cleanup:
-    gbinder_local_request_unref(req);
-    gbinder_remote_reply_unref(reply);
-    return success;
-}
-
 BiomFingerprintHidl*
 fingerprint_hidl_init(const FingerprintHidlCallbacks* callbacks, gpointer user_data)
 {
     GBinderServiceManager* sm;
     GBinderRemoteObject* fingerprint_remote;
-    GBinderRemoteObject* gatekeeper_remote;
     BiomFingerprintHidl* self;
 
     g_debug("Initializing fingerprint HIDL interface");
@@ -1000,19 +676,10 @@ fingerprint_hidl_init(const FingerprintHidlCallbacks* callbacks, gpointer user_d
         return NULL;
     }
 
-    gatekeeper_remote = gbinder_servicemanager_get_service_sync(sm, GK_SERVICE, NULL);
-    if (!gatekeeper_remote) {
-        g_debug("Failed to get gatekeeper remote service");
-        /* autoreleased, not ours to unref */
-        gbinder_servicemanager_unref(sm);
-        return NULL;
-    }
-
     self = g_new0(BiomFingerprintHidl, 1);
     self->sm = sm;
-    /* autoreleased, take our own references */
+    /* autoreleased, take our own reference */
     self->fingerprint_remote = gbinder_remote_object_ref(fingerprint_remote);
-    self->gatekeeper_remote = gbinder_remote_object_ref(gatekeeper_remote);
     self->available = FALSE;
 
     if (callbacks)
@@ -1027,9 +694,9 @@ fingerprint_hidl_init(const FingerprintHidlCallbacks* callbacks, gpointer user_d
         return NULL;
     }
 
-    self->gatekeeper_client = gbinder_client_new(self->gatekeeper_remote, GK);
-    if (!self->gatekeeper_client) {
-        g_debug("Failed to create gatekeeper client");
+    self->gatekeeper = gatekeeper_new();
+    if (!gatekeeper_is_available(self->gatekeeper)) {
+        g_debug("No Gatekeeper HAL found");
         fingerprint_hidl_cleanup(self);
         return NULL;
     }
@@ -1061,10 +728,7 @@ fingerprint_hidl_cleanup(BiomFingerprintHidl* self)
         self->fingerprint_client = NULL;
     }
 
-    if (self->gatekeeper_client) {
-        gbinder_client_unref(self->gatekeeper_client);
-        self->gatekeeper_client = NULL;
-    }
+    g_clear_pointer(&self->gatekeeper, gatekeeper_free);
 
     if (self->fingerprint_callback) {
         gbinder_local_object_unref(self->fingerprint_callback);
@@ -1074,11 +738,6 @@ fingerprint_hidl_cleanup(BiomFingerprintHidl* self)
     if (self->fingerprint_remote) {
         gbinder_remote_object_unref(self->fingerprint_remote);
         self->fingerprint_remote = NULL;
-    }
-
-    if (self->gatekeeper_remote) {
-        gbinder_remote_object_unref(self->gatekeeper_remote);
-        self->gatekeeper_remote = NULL;
     }
 
     if (self->sm) {
@@ -1115,10 +774,9 @@ gboolean
 fingerprint_hidl_perform_enrollment(BiomFingerprintHidl* self, const gchar* password, guint32 timeout_sec)
 {
     guint64 auth;
-    void* handle = NULL;
-    guint32 handle_size = 0;
-    void* auth_token = NULL;
-    gboolean verify_success = FALSE;
+    HwAuthToken token;
+    guint8 auth_token[HW_AUTH_TOKEN_HIDL_SIZE];
+    gboolean success = FALSE;
 
     if (!self || !self->available) {
         g_debug("Fingerprint HIDL interface not available for enrollment");
@@ -1133,50 +791,20 @@ fingerprint_hidl_perform_enrollment(BiomFingerprintHidl* self, const gchar* pass
         return FALSE;
     }
 
-    if (!fingerprint_hidl_gatekeeper_connect(self))
-        return FALSE;
-
-    /* 69 bytes for hw_auth_token_t */
-    auth_token = g_malloc(69);
-    if (!auth_token) {
-        g_warning("Failed to allocate memory for auth token");
-        return FALSE;
-    }
-
-    if (!fingerprint_hidl_gatekeeper_load_handle_file(0 /* uid */, &handle, &handle_size)) {
-        g_debug("No existing handle found, enrolling password first");
-        fingerprint_hidl_gatekeeper_delete_user(self, 0 /* uid */);
-        g_free(fingerprint_hidl_gatekeeper_enroll(self, 0 /* uid */,
-                                                  password ? password : "default_password"));
-
-        if (!fingerprint_hidl_gatekeeper_load_handle_file(0 /* uid */, &handle, &handle_size)) {
-            g_warning("Failed to load password handle after enrollment");
-            g_free(auth_token);
-            return FALSE;
-        }
-    }
-
-    verify_success = fingerprint_hidl_gatekeeper_verify(
-        self,
-        0,
-        auth,
-        handle,
-        handle_size,
-        password ? password : "default_password",
-        auth_token);
-
-    g_free(handle);
-
-    if (verify_success) {
+    if (gatekeeper_get_auth_token(self->gatekeeper, 0 /* uid */, auth,
+                                  password ? password : "default_password", &token) &&
+        hw_auth_token_to_hidl(&token, auth_token)) {
         g_debug("Password verification successful, proceeding to enroll fingerprint");
         fingerprint_hidl_enroll(self, auth_token, 0 /* gid */, timeout_sec > 0 ? timeout_sec : 60);
+        success = TRUE;
     } else {
         g_warning("Password verification failed, cannot enroll fingerprint");
     }
 
-    g_free(auth_token);
+    explicit_bzero(&token, sizeof(token));
+    explicit_bzero(auth_token, sizeof(auth_token));
 
-    return verify_success;
+    return success;
 }
 
 gboolean

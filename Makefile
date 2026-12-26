@@ -38,6 +38,10 @@ SOURCES = src/biomd.c \
           src/fingerprint_binder_hidl.c \
           src/fingerprint_aidl_backend.c \
           src/fingerprint_binder_aidl.c \
+          src/aidl_util.c \
+          src/gatekeeper.c \
+          src/gatekeeper_aidl.c \
+          src/gatekeeper_hidl.c \
           src/database.c \
           src/fpd_compat.c \
           src/face.c \
