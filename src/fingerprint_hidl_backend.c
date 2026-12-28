@@ -120,6 +120,31 @@ hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 
     return FALSE;
 }
 
+static gboolean
+hidl_finger_down(FingerprintBackend *self, gint32 x, gint32 y, gfloat minor, gfloat major)
+{
+    (void) self;
+    (void) x;
+    (void) y;
+    (void) minor;
+    (void) major;
+    return FALSE;
+}
+
+static gboolean
+hidl_sensor_is_illuminated(FingerprintBackend *self)
+{
+    (void) self;
+    return FALSE;
+}
+
+static gboolean
+hidl_finger_up(FingerprintBackend *self)
+{
+    (void) self;
+    return FALSE;
+}
+
 static void
 hidl_cleanup(FingerprintBackend *self)
 {
@@ -144,7 +169,10 @@ fingerprint_hidl_backend_new(FingerprintBackendCallbacks callbacks)
         .remove_fingerprint = hidl_remove_fingerprint,
         .cleanup = hidl_cleanup,
         .get_sensor_type = hidl_get_sensor_type,
-        .get_sensor_location = hidl_get_sensor_location
+        .get_sensor_location = hidl_get_sensor_location,
+        .finger_down = hidl_finger_down,
+        .sensor_is_illuminated = hidl_sensor_is_illuminated,
+        .finger_up = hidl_finger_up
     };
 
     FingerprintBackend *backend = fingerprint_backend_new(vtable, callbacks);

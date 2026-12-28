@@ -31,6 +31,9 @@ enum FingerprintAidlFunctions {
     FP_CREATE_SESSION,                                      /* 2 */
 };
 
+/* answered by every stable AIDL interface */
+#define AIDL_GET_INTERFACE_VERSION  0x00ffffff
+
 /* android.hardware.biometrics.fingerprint.ISession */
 enum SessionAidlFunctions {
     SESSION_GENERATE_CHALLENGE = GBINDER_FIRST_CALL_TRANSACTION, /* 1 */
@@ -44,6 +47,15 @@ enum SessionAidlFunctions {
     SESSION_INVALIDATE_AUTHENTICATOR_ID,                    /* 9 */
     SESSION_RESET_LOCKOUT,                                  /* 10 */
     SESSION_CLOSE,                                          /* 11 */
+    SESSION_ON_POINTER_DOWN,                                /* 12 */
+    SESSION_ON_POINTER_UP,                                  /* 13 */
+    SESSION_ON_UI_READY,                                    /* 14 */
+    /* version 2 */
+    SESSION_AUTHENTICATE_WITH_CONTEXT,                      /* 15 */
+    SESSION_ENROLL_WITH_CONTEXT,                            /* 16 */
+    SESSION_DETECT_INTERACTION_WITH_CONTEXT,                /* 17 */
+    SESSION_ON_POINTER_DOWN_WITH_CONTEXT,                   /* 18 */
+    SESSION_ON_POINTER_UP_WITH_CONTEXT,                     /* 19 */
 };
 
 /* android.hardware.biometrics.fingerprint.FingerprintSensorType */
@@ -124,12 +136,20 @@ struct _BiomFingerprintAidl {
 
     Gatekeeper* gatekeeper;
 
+    gint32 hal_version;
     gint32 sensor_id;
     gint32 sensor_type;
     gint32 sensor_x;
     gint32 sensor_y;
     gint32 sensor_radius;
     gboolean available;
+
+    /* the finger on an under-display sensor */
+    gfloat finger_x;
+    gfloat finger_y;
+    gfloat finger_minor;
+    gfloat finger_major;
+    gint64 finger_down_ms;
 
     /* enrollment in progress, waiting for onChallengeGenerated */
     gboolean enroll_pending;
@@ -577,6 +597,28 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
         (gbinder_local_object_new_reply(obj), 0) : NULL;
 }
 
+/* int getInterfaceVersion(); */
+static gint32
+fingerprint_aidl_get_hal_version(BiomFingerprintAidl* self)
+{
+    GBinderLocalRequest* req;
+    GBinderRemoteReply* reply;
+    GBinderReader reader;
+    int status = GBINDER_STATUS_FAILED;
+    gint32 version = 1;
+
+    req = gbinder_client_new_request2(self->fingerprint_client, AIDL_GET_INTERFACE_VERSION);
+    reply = gbinder_client_transact_sync_reply(self->fingerprint_client,
+                                               AIDL_GET_INTERFACE_VERSION, req, &status);
+    if (aidl_reply_ok(reply, status, &reader, "IFingerprint::getInterfaceVersion"))
+        gbinder_reader_read_int32(&reader, &version);
+
+    gbinder_remote_reply_unref(reply);
+    gbinder_local_request_unref(req);
+
+    return version;
+}
+
 /* SensorLocation { int displayId; int sensorLocationX; int sensorLocationY;
  *                  int sensorRadius; ... } */
 static gboolean
@@ -740,6 +782,7 @@ fingerprint_aidl_init(const FingerprintAidlCallbacks* callbacks, gpointer user_d
     }
     gbinder_local_object_set_stability(self->session_callback, GBINDER_STABILITY_VINTF);
 
+    self->hal_version = fingerprint_aidl_get_hal_version(self);
     fingerprint_aidl_read_sensor_props(self);
 
     if (!fingerprint_aidl_create_session(self)) {
@@ -949,6 +992,116 @@ fingerprint_aidl_get_sensor_location(const BiomFingerprintAidl* self,
     *y = self->sensor_y;
     *radius = self->sensor_radius;
     return TRUE;
+}
+
+/* whether an enroll or authenticate waits for a finger on an under-display sensor */
+static gboolean
+fingerprint_aidl_wants_finger(const BiomFingerprintAidl* self)
+{
+    return self && self->available && !self->enroll_pending &&
+           fingerprint_aidl_get_sensor_type(self) != SENSOR_UNKNOWN;
+}
+
+/*
+ * PointerContext { int pointerId; float x; float y; float minor; float major;
+ *                  float orientation; boolean isAod; long time; long gestureStart; }
+ */
+static void
+fingerprint_aidl_write_pointer_context(const BiomFingerprintAidl* self, GBinderWriter* writer)
+{
+    GBinderWriter context;
+
+    gbinder_writer_start_parcelable(writer, &context);
+    gbinder_writer_append_int32(&context, 0);
+    gbinder_writer_append_float(&context, self->finger_x);
+    gbinder_writer_append_float(&context, self->finger_y);
+    gbinder_writer_append_float(&context, self->finger_minor);
+    gbinder_writer_append_float(&context, self->finger_major);
+    gbinder_writer_append_float(&context, 0);
+    gbinder_writer_append_int32(&context, 0);
+    gbinder_writer_append_int64(&context, g_get_monotonic_time() / 1000);
+    gbinder_writer_append_int64(&context, self->finger_down_ms);
+    gbinder_writer_finish_parcelable(&context);
+}
+
+gboolean
+fingerprint_aidl_finger_down(BiomFingerprintAidl* self, gint32 x, gint32 y,
+                             gfloat minor, gfloat major)
+{
+    GBinderLocalRequest* req;
+    GBinderWriter writer;
+
+    if (!fingerprint_aidl_wants_finger(self))
+        return FALSE;
+
+    self->finger_x = (gfloat)x;
+    self->finger_y = (gfloat)y;
+    self->finger_minor = minor;
+    self->finger_major = major;
+    self->finger_down_ms = g_get_monotonic_time() / 1000;
+
+    if (self->hal_version >= 2) {
+        /* void onPointerDownWithContext(in PointerContext context); */
+        req = gbinder_client_new_request2(self->session_client,
+                                          SESSION_ON_POINTER_DOWN_WITH_CONTEXT);
+        gbinder_local_request_init_writer(req, &writer);
+        fingerprint_aidl_write_pointer_context(self, &writer);
+        return aidl_call_void(self->session_client, SESSION_ON_POINTER_DOWN_WITH_CONTEXT,
+                              req, "ISession::onPointerDownWithContext");
+    }
+
+    /* void onPointerDown(in int pointerId, in int x, in int y, in float minor, in float major); */
+    req = gbinder_client_new_request2(self->session_client, SESSION_ON_POINTER_DOWN);
+    gbinder_local_request_init_writer(req, &writer);
+    gbinder_writer_append_int32(&writer, 0);
+    gbinder_writer_append_int32(&writer, x);
+    gbinder_writer_append_int32(&writer, y);
+    gbinder_writer_append_float(&writer, minor);
+    gbinder_writer_append_float(&writer, major);
+    return aidl_call_void(self->session_client, SESSION_ON_POINTER_DOWN,
+                          req, "ISession::onPointerDown");
+}
+
+gboolean
+fingerprint_aidl_sensor_is_illuminated(BiomFingerprintAidl* self)
+{
+    GBinderLocalRequest* req;
+
+    /* the HAL only uses it for an optical sensor */
+    if (!fingerprint_aidl_wants_finger(self) ||
+        fingerprint_aidl_get_sensor_type(self) != SENSOR_UNDER_SCREEN_OPTICAL)
+        return FALSE;
+
+    /* void onUiReady(); */
+    req = gbinder_client_new_request2(self->session_client, SESSION_ON_UI_READY);
+    return aidl_call_void(self->session_client, SESSION_ON_UI_READY, req, "ISession::onUiReady");
+}
+
+gboolean
+fingerprint_aidl_finger_up(BiomFingerprintAidl* self)
+{
+    GBinderLocalRequest* req;
+    GBinderWriter writer;
+
+    if (!fingerprint_aidl_wants_finger(self))
+        return FALSE;
+
+    if (self->hal_version >= 2) {
+        /* void onPointerUpWithContext(in PointerContext context); */
+        req = gbinder_client_new_request2(self->session_client,
+                                          SESSION_ON_POINTER_UP_WITH_CONTEXT);
+        gbinder_local_request_init_writer(req, &writer);
+        fingerprint_aidl_write_pointer_context(self, &writer);
+        return aidl_call_void(self->session_client, SESSION_ON_POINTER_UP_WITH_CONTEXT,
+                              req, "ISession::onPointerUpWithContext");
+    }
+
+    /* void onPointerUp(in int pointerId); */
+    req = gbinder_client_new_request2(self->session_client, SESSION_ON_POINTER_UP);
+    gbinder_local_request_init_writer(req, &writer);
+    gbinder_writer_append_int32(&writer, 0);
+    return aidl_call_void(self->session_client, SESSION_ON_POINTER_UP,
+                          req, "ISession::onPointerUp");
 }
 
 void

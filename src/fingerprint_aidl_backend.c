@@ -118,6 +118,27 @@ aidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 
            fingerprint_aidl_get_sensor_location(data->aidl, x, y, radius);
 }
 
+static gboolean
+aidl_finger_down(FingerprintBackend *self, gint32 x, gint32 y, gfloat minor, gfloat major)
+{
+    FingerprintAidlData *data = (FingerprintAidlData *)self->impl_data;
+    return data && data->aidl && fingerprint_aidl_finger_down(data->aidl, x, y, minor, major);
+}
+
+static gboolean
+aidl_sensor_is_illuminated(FingerprintBackend *self)
+{
+    FingerprintAidlData *data = (FingerprintAidlData *)self->impl_data;
+    return data && data->aidl && fingerprint_aidl_sensor_is_illuminated(data->aidl);
+}
+
+static gboolean
+aidl_finger_up(FingerprintBackend *self)
+{
+    FingerprintAidlData *data = (FingerprintAidlData *)self->impl_data;
+    return data && data->aidl && fingerprint_aidl_finger_up(data->aidl);
+}
+
 static void
 aidl_cleanup(FingerprintBackend *self)
 {
@@ -142,7 +163,10 @@ fingerprint_aidl_backend_new(FingerprintBackendCallbacks callbacks)
         .remove_fingerprint = aidl_remove_fingerprint,
         .cleanup = aidl_cleanup,
         .get_sensor_type = aidl_get_sensor_type,
-        .get_sensor_location = aidl_get_sensor_location
+        .get_sensor_location = aidl_get_sensor_location,
+        .finger_down = aidl_finger_down,
+        .sensor_is_illuminated = aidl_sensor_is_illuminated,
+        .finger_up = aidl_finger_up
     };
 
     FingerprintBackend *backend = fingerprint_backend_new(vtable, callbacks);
