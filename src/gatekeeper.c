@@ -118,18 +118,6 @@ gatekeeper_is_available(Gatekeeper* self)
 }
 
 gboolean
-gatekeeper_has_credential(guint32 uid)
-{
-    GBytes* handle = gatekeeper_load_handle(uid);
-
-    if (!handle)
-        return FALSE;
-
-    g_bytes_unref(handle);
-    return TRUE;
-}
-
-gboolean
 gatekeeper_get_auth_token(Gatekeeper* self, guint32 uid, guint64 challenge,
                           const char* password, HwAuthToken* token)
 {

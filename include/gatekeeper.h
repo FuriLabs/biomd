@@ -53,15 +53,6 @@ gboolean
 gatekeeper_is_available(Gatekeeper* self);
 
 /**
- * Check if a user has a stored credential
- *
- * @param uid Gatekeeper user ID
- * @return TRUE if there is one, FALSE otherwise
- */
-gboolean
-gatekeeper_has_credential(guint32 uid);
-
-/**
  * Get an auth token for a challenge. If the user has no credential yet, the
  * password is enrolled first.
  *
