@@ -8,6 +8,7 @@
 
 #include <glib.h>
 #include <gio/gio.h>
+#include "biomd_enums.h"
 #include "fingerprint_hidl_backend.h"
 
 typedef struct _BiomFingerprintHidl BiomFingerprintHidl;
@@ -124,6 +125,35 @@ fingerprint_hidl_cancel_operation(BiomFingerprintHidl *hidl);
  */
 gboolean
 fingerprint_hidl_remove_fingerprint(BiomFingerprintHidl *hidl, guint32 finger_id);
+
+/**
+ * What kind of sensor it is
+ * @param hidl The HIDL instance
+ * @return SENSOR_UNKNOWN if it is not under the display
+ */
+FingerprintSensorType
+fingerprint_hidl_get_sensor_type(const BiomFingerprintHidl *hidl);
+
+/**
+ * Pass on a finger put on an under-display sensor
+ * @param hidl The HIDL instance
+ * @param x Centre of the touch in display pixels
+ * @param y Centre of the touch in display pixels
+ * @param minor Short axis of the touch in display pixels
+ * @param major Long axis of the touch in display pixels
+ * @return TRUE on success, FALSE on failure
+ */
+gboolean
+fingerprint_hidl_finger_down(BiomFingerprintHidl *hidl, gint32 x, gint32 y,
+                             gfloat minor, gfloat major);
+
+/**
+ * Pass on that the finger has left an under-display sensor
+ * @param hidl The HIDL instance
+ * @return TRUE on success, FALSE on failure
+ */
+gboolean
+fingerprint_hidl_finger_up(BiomFingerprintHidl *hidl);
 
 /**
  * Clean up HIDL resources

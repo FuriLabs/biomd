@@ -102,14 +102,14 @@ hidl_remove_fingerprint(FingerprintBackend *self, guint32 finger_id)
     return data && data->hidl && fingerprint_hidl_remove_fingerprint(data->hidl, finger_id);
 }
 
-/* under-display sensors are not supported with HIDL */
 static FingerprintSensorType
 hidl_get_sensor_type(FingerprintBackend *self)
 {
-    (void) self;
-    return SENSOR_UNKNOWN;
+    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
+    return (data && data->hidl) ? fingerprint_hidl_get_sensor_type(data->hidl) : SENSOR_UNKNOWN;
 }
 
+/* HIDL does not tell, the client has to know it for the device */
 static gboolean
 hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 *radius)
 {
@@ -123,26 +123,22 @@ hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 
 static gboolean
 hidl_finger_down(FingerprintBackend *self, gint32 x, gint32 y, gfloat minor, gfloat major)
 {
-    (void) self;
-    (void) x;
-    (void) y;
-    (void) minor;
-    (void) major;
-    return FALSE;
+    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
+    return data && data->hidl && fingerprint_hidl_finger_down(data->hidl, x, y, minor, major);
 }
 
+/* HIDL has no such call, the HAL starts on onFingerDown */
 static gboolean
 hidl_sensor_is_illuminated(FingerprintBackend *self)
 {
-    (void) self;
-    return FALSE;
+    return hidl_get_sensor_type(self) == SENSOR_UNDER_SCREEN_OPTICAL;
 }
 
 static gboolean
 hidl_finger_up(FingerprintBackend *self)
 {
-    (void) self;
-    return FALSE;
+    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
+    return data && data->hidl && fingerprint_hidl_finger_up(data->hidl);
 }
 
 static void
