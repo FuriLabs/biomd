@@ -4,6 +4,7 @@
  */
 
 #include "biomd.h"
+#include "keystore_secret.h"
 
 typedef struct {
     guint biomd_registration_id;
@@ -60,6 +61,8 @@ biomd_init(GDBusConnection *connection, GError **error)
         NULL,
         NULL,
         NULL);
+
+    keystore_secret_init();
     return TRUE;
 }
 
@@ -86,6 +89,7 @@ biomd_cleanup(GDBusConnection *connection)
         service_state->face_registration_id = 0;
     }
 
+    keystore_secret_cleanup();
     manager_cleanup(connection);
     fingerprint_cleanup(connection);
     face_cleanup(connection);

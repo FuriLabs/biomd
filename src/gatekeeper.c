@@ -16,7 +16,6 @@ struct _Gatekeeper {
     GBinderServiceManager* sm;
     GBinderRemoteObject* remote;
     GBinderClient* client;
-    gboolean secret_agreed;
 };
 
 static void
@@ -26,7 +25,6 @@ gatekeeper_disconnect(Gatekeeper* self)
     g_clear_pointer(&self->remote, gbinder_remote_object_unref);
     g_clear_pointer(&self->sm, gbinder_servicemanager_unref);
     self->backend = NULL;
-    self->secret_agreed = FALSE;
 }
 
 static gboolean
@@ -128,8 +126,7 @@ gatekeeper_get_auth_token(Gatekeeper* self, guint32 uid, guint64 challenge,
         return FALSE;
 
     /* the HAL signs the token with this secret, devices without KeyMint have none */
-    if (!self->secret_agreed)
-        self->secret_agreed = keystore_secret_agree();
+    keystore_secret_agree();
 
     handle = gatekeeper_load_handle(uid);
     if (!handle) {

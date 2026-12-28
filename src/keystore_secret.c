@@ -22,6 +22,19 @@ typedef struct {
     GBytes* nonce;
 } Participant;
 
+#define MAX_ATTEMPTS 30
+
+static const char* const watch_names[] = {
+    SHARED_SECRET_IFACE "/default",
+    SHARED_SECRET_IFACE "/strongbox",
+};
+
+static GBinderServiceManager* watch_sm;
+static gulong watch_ids[G_N_ELEMENTS(watch_names)];
+static gboolean secret_agreed;
+static guint agree_id;
+static guint attempts;
+
 static void
 participant_free(gpointer data)
 {
@@ -188,17 +201,20 @@ agree_secret(GPtrArray* participants)
 gboolean
 keystore_secret_agree(void)
 {
-    GBinderServiceManager* sm = gbinder_servicemanager_new(BINDER_DEVICE);
+    GBinderServiceManager* sm;
     GPtrArray* participants;
-    gboolean agreed = FALSE;
 
+    if (secret_agreed)
+        return TRUE;
+
+    sm = gbinder_servicemanager_new(BINDER_DEVICE);
     if (!sm)
         return FALSE;
 
     participants = connect_participants(sm);
     if (participants->len) {
-        agreed = agree_secret(participants);
-        if (agreed)
+        secret_agreed = agree_secret(participants);
+        if (secret_agreed)
             g_debug("KeyMint shared secret agreed by %u participant(s)", participants->len);
         else
             g_warning("KeyMint shared secret not agreed, auth tokens will not verify");
@@ -206,5 +222,69 @@ keystore_secret_agree(void)
 
     g_ptr_array_unref(participants);
     gbinder_servicemanager_unref(sm);
-    return agreed;
+    return secret_agreed;
+}
+
+static gboolean
+agree_attempt(gpointer user_data)
+{
+    (void) user_data;
+
+    /* a HAL can register before it is ready */
+    if (!keystore_secret_agree() && ++attempts < MAX_ATTEMPTS) {
+        agree_id = g_timeout_add_seconds(1, agree_attempt, NULL);
+        return G_SOURCE_REMOVE;
+    }
+
+    agree_id = 0;
+    return G_SOURCE_REMOVE;
+}
+
+/* a HAL that is new or has restarted does not have the secret */
+static void
+participant_registered(GBinderServiceManager* sm, const char* name, void* user_data)
+{
+    (void) sm;
+    (void) user_data;
+
+    g_debug("%s registered", name);
+    secret_agreed = FALSE;
+    attempts = 0;
+
+    /* they often come together */
+    if (agree_id)
+        g_source_remove(agree_id);
+    agree_id = g_idle_add(agree_attempt, NULL);
+}
+
+void
+keystore_secret_init(void)
+{
+    if (watch_sm)
+        return;
+
+    watch_sm = gbinder_servicemanager_new(BINDER_DEVICE);
+    if (!watch_sm)
+        return;
+
+    /* also called for those that are there already */
+    for (guint i = 0; i < G_N_ELEMENTS(watch_names); i++)
+        watch_ids[i] = gbinder_servicemanager_add_registration_handler(
+            watch_sm, watch_names[i], participant_registered, NULL);
+}
+
+void
+keystore_secret_cleanup(void)
+{
+    if (agree_id) {
+        g_source_remove(agree_id);
+        agree_id = 0;
+    }
+
+    if (watch_sm) {
+        gbinder_servicemanager_remove_handlers(watch_sm, watch_ids, G_N_ELEMENTS(watch_ids));
+        g_clear_pointer(&watch_sm, gbinder_servicemanager_unref);
+    }
+
+    secret_agreed = FALSE;
 }
