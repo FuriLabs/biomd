@@ -23,6 +23,8 @@
 #define FP_AIDL_CANCEL      "android.hardware.biometrics.common.ICancellationSignal"
 #define FP_AIDL_SERVICE     FP_AIDL "/default"
 
+#define DEFAULT_PASSWORD    "default_password"
+
 /* android.hardware.biometrics.fingerprint.IFingerprint */
 enum FingerprintAidlFunctions {
     FP_GET_SENSOR_PROPS = GBINDER_FIRST_CALL_TRANSACTION,   /* 1 */
@@ -124,10 +126,10 @@ struct _BiomFingerprintAidl {
     /* enrollment in progress, waiting for onChallengeGenerated */
     gboolean enroll_pending;
     gchar* enroll_password;
-    guint enroll_idle_id;
-    gint64 challenge;
-    gboolean challenge_active;
-    guint revoke_idle_id;
+    gboolean challenge_requested;
+
+    /* resetLockout sent, waiting for onLockoutCleared */
+    gboolean lockout_reset;
 
     FingerprintAidlCallbacks callbacks;
     gpointer user_data;
@@ -253,65 +255,18 @@ fingerprint_aidl_forget_password(BiomFingerprintAidl* self)
     }
 }
 
-/* void revokeChallenge(in long challenge); */
-static void
-fingerprint_aidl_revoke_challenge(BiomFingerprintAidl* self)
-{
-    GBinderLocalRequest* req;
-    GBinderWriter writer;
-
-    if (!self->challenge_active || !self->session_client)
-        return;
-
-    self->challenge_active = FALSE;
-
-    req = gbinder_client_new_request2(self->session_client, SESSION_REVOKE_CHALLENGE);
-    gbinder_local_request_init_writer(req, &writer);
-    gbinder_writer_append_int64(&writer, self->challenge);
-    aidl_call_void(self->session_client, SESSION_REVOKE_CHALLENGE, req,
-                   "ISession::revokeChallenge");
-}
-
-static gboolean
-fingerprint_aidl_revoke_challenge_idle(gpointer user_data)
-{
-    BiomFingerprintAidl* self = (BiomFingerprintAidl*) user_data;
-
-    self->revoke_idle_id = 0;
-    fingerprint_aidl_revoke_challenge(self);
-
-    return G_SOURCE_REMOVE;
-}
-
-/*
- * For the session callbacks, which run while the HAL waits for their reply:
- * revoke the challenge from the main loop rather than from inside them.
- */
-static void
-fingerprint_aidl_schedule_revoke(BiomFingerprintAidl* self)
-{
-    if (self->challenge_active && !self->revoke_idle_id)
-        self->revoke_idle_id = g_idle_add(fingerprint_aidl_revoke_challenge_idle, self);
-}
-
 /* enrollment, continued once onChallengeGenerated has brought the challenge */
-static gboolean
-fingerprint_aidl_enroll_idle(gpointer user_data)
+static void
+fingerprint_aidl_enroll_with_challenge(BiomFingerprintAidl* self, gint64 challenge)
 {
-    BiomFingerprintAidl* self = (BiomFingerprintAidl*) user_data;
     HwAuthToken auth_token;
     gboolean have_token = FALSE;
     gboolean success;
 
-    self->enroll_idle_id = 0;
-
-    if (!self->enroll_pending)
-        return G_SOURCE_REMOVE;
-
     self->enroll_pending = FALSE;
     memset(&auth_token, 0, sizeof(auth_token));
 
-    have_token = gatekeeper_get_auth_token(self->gatekeeper, 0, (guint64)self->challenge,
+    have_token = gatekeeper_get_auth_token(self->gatekeeper, 0, (guint64)challenge,
                                            self->enroll_password, &auth_token);
 
     fingerprint_aidl_forget_password(self);
@@ -322,13 +277,43 @@ fingerprint_aidl_enroll_idle(gpointer user_data)
     success = fingerprint_aidl_send_enroll(self, have_token ? &auth_token : NULL);
     explicit_bzero(&auth_token, sizeof(auth_token));
 
-    if (!success) {
-        fingerprint_aidl_schedule_revoke(self);
-        if (self->callbacks.error)
-            self->callbacks.error(self->user_data, FINGERPRINT_ERROR_UNABLE_TO_PROCESS, 0);
+    if (!success && self->callbacks.error)
+        self->callbacks.error(self->user_data, FINGERPRINT_ERROR_UNABLE_TO_PROCESS, 0);
+}
+
+/* void resetLockout(in HardwareAuthToken hat); */
+static gboolean
+fingerprint_aidl_reset_lockout(BiomFingerprintAidl* self)
+{
+    GBinderLocalRequest* req;
+    GBinderWriter writer;
+    HwAuthToken auth_token;
+
+    /* the HAL checks the token's age, not its challenge */
+    if (!gatekeeper_get_auth_token(self->gatekeeper, 0, 0, DEFAULT_PASSWORD, &auth_token)) {
+        g_warning("Could not get an auth token to reset the lockout with");
+        return FALSE;
     }
 
-    return G_SOURCE_REMOVE;
+    req = gbinder_client_new_request2(self->session_client, SESSION_RESET_LOCKOUT);
+    gbinder_local_request_init_writer(req, &writer);
+    fingerprint_aidl_write_auth_token(&writer, &auth_token);
+    explicit_bzero(&auth_token, sizeof(auth_token));
+
+    return aidl_call_void(self->session_client, SESSION_RESET_LOCKOUT, req,
+                          "ISession::resetLockout");
+}
+
+/*
+ * Lockout is part of Error on HIDL. Limiting the attempts is up to the client,
+ * so report it once the HAL can identify again.
+ */
+static void
+fingerprint_aidl_report_lockout(BiomFingerprintAidl* self)
+{
+    self->lockout_reset = FALSE;
+    if (self->callbacks.error)
+        self->callbacks.error(self->user_data, FINGERPRINT_ERROR_LOCKOUT, 0);
 }
 
 static int
@@ -344,11 +329,10 @@ fingerprint_aidl_handle_challenge_generated(BiomFingerprintAidl* self, GBinderRe
 
     g_debug("onChallengeGenerated");
 
-    self->challenge = challenge;
-    self->challenge_active = TRUE;
+    self->challenge_requested = FALSE;
 
-    if (self->enroll_pending && !self->enroll_idle_id)
-        self->enroll_idle_id = g_idle_add(fingerprint_aidl_enroll_idle, self);
+    if (self->enroll_pending)
+        fingerprint_aidl_enroll_with_challenge(self, challenge);
 
     return GBINDER_STATUS_OK;
 }
@@ -387,7 +371,15 @@ fingerprint_aidl_handle_error(BiomFingerprintAidl* self, GBinderReader* reader)
 
         g_debug("onError error: %d, vendor_code: %d", error, vendor_code);
 
-        fingerprint_aidl_schedule_revoke(self);
+        /* late, from the identification that ended in the lockout */
+        if (self->lockout_reset && error == AIDL_ERROR_CANCELED)
+            return GBINDER_STATUS_OK;
+
+        /* the HAL refused to reset the lockout */
+        if (self->lockout_reset) {
+            fingerprint_aidl_report_lockout(self);
+            return GBINDER_STATUS_OK;
+        }
 
         if (self->callbacks.error)
             self->callbacks.error(self->user_data,
@@ -412,9 +404,6 @@ fingerprint_aidl_handle_enrollment_progress(BiomFingerprintAidl* self, GBinderRe
 
         g_debug("onEnrollmentProgress enrollment_id: %d, remaining: %d",
                 enrollment_id, remaining);
-
-        if (remaining == 0)
-            fingerprint_aidl_schedule_revoke(self);
 
         if (self->callbacks.enroll_result)
             self->callbacks.enroll_result(self->user_data, (guint32)enrollment_id,
@@ -541,17 +530,23 @@ fingerprint_aidl_session_callback(GBinderLocalObject* obj, GBinderRemoteRequest*
             break;
         case CB_ON_LOCKOUT_TIMED:
         case CB_ON_LOCKOUT_PERMANENT:
-            /* lockout is part of Error on HIDL */
             g_debug("onLockout (code %u)", code);
-            if (self->callbacks.error)
-                self->callbacks.error(self->user_data, FINGERPRINT_ERROR_LOCKOUT, 0);
+            /* the HAL may answer before the call returns */
+            self->lockout_reset = TRUE;
+            if (!fingerprint_aidl_reset_lockout(self))
+                fingerprint_aidl_report_lockout(self);
             *status = GBINDER_STATUS_OK;
             break;
         case CB_ON_CHALLENGE_GENERATED:
             *status = fingerprint_aidl_handle_challenge_generated(self, &reader);
             break;
-        case CB_ON_CHALLENGE_REVOKED:
         case CB_ON_LOCKOUT_CLEARED:
+            g_debug("onLockoutCleared");
+            if (self->lockout_reset)
+                fingerprint_aidl_report_lockout(self);
+            *status = GBINDER_STATUS_OK;
+            break;
+        case CB_ON_CHALLENGE_REVOKED:
         case CB_ON_INTERACTION_DETECTED:
         case CB_ON_AUTHENTICATOR_ID_RETRIEVED:
         case CB_ON_AUTHENTICATOR_ID_INVALIDATED:
@@ -762,28 +757,27 @@ fingerprint_aidl_perform_enrollment(BiomFingerprintAidl* self, const gchar* pass
     g_debug("Starting AIDL fingerprint enrollment sequence");
 
     if (!password)
-        password = "default_password";
+        password = DEFAULT_PASSWORD;
 
     if (!gatekeeper_is_available(self->gatekeeper)) {
         g_debug("No Gatekeeper; enrolling with an empty auth token");
         return fingerprint_aidl_send_enroll(self, NULL);
     }
 
-    /* a challenge left from an earlier attempt goes back first */
-    if (self->revoke_idle_id) {
-        g_source_remove(self->revoke_idle_id);
-        self->revoke_idle_id = 0;
-    }
-    fingerprint_aidl_revoke_challenge(self);
-
     fingerprint_aidl_forget_password(self);
     self->enroll_password = g_strdup(password);
     self->enroll_pending = TRUE;
 
-    /* void generateChallenge(); enrollment continues in fingerprint_aidl_enroll_idle() */
+    /* one is on its way already, from an enrollment that was cancelled */
+    if (self->challenge_requested)
+        return TRUE;
+
+    /* void generateChallenge(); enrollment continues in onChallengeGenerated */
+    self->challenge_requested = TRUE;
     req = gbinder_client_new_request2(self->session_client, SESSION_GENERATE_CHALLENGE);
     if (!aidl_call_void(self->session_client, SESSION_GENERATE_CHALLENGE, req,
                         "ISession::generateChallenge")) {
+        self->challenge_requested = FALSE;
         self->enroll_pending = FALSE;
         fingerprint_aidl_forget_password(self);
         return FALSE;
@@ -840,14 +834,15 @@ fingerprint_aidl_cancel_operation(BiomFingerprintAidl* self)
         /* enroll() is not sent yet, so there is nothing to cancel in the HAL */
         g_debug("Enrollment cancelled while waiting for the challenge");
         self->enroll_pending = FALSE;
-        if (self->enroll_idle_id) {
-            g_source_remove(self->enroll_idle_id);
-            self->enroll_idle_id = 0;
-        }
         fingerprint_aidl_forget_password(self);
-        fingerprint_aidl_schedule_revoke(self);
         if (self->callbacks.error)
             self->callbacks.error(self->user_data, FINGERPRINT_ERROR_CANCELED, 0);
+        return TRUE;
+    }
+
+    if (self->lockout_reset) {
+        /* the HAL has ended the identification already */
+        self->lockout_reset = FALSE;
         return TRUE;
     }
 
@@ -897,11 +892,6 @@ fingerprint_aidl_cleanup(BiomFingerprintAidl* self)
 
     self->available = FALSE;
 
-    if (self->enroll_idle_id)
-        g_source_remove(self->enroll_idle_id);
-    if (self->revoke_idle_id)
-        g_source_remove(self->revoke_idle_id);
-    self->enroll_idle_id = self->revoke_idle_id = 0;
     self->enroll_pending = FALSE;
     fingerprint_aidl_forget_password(self);
 
