@@ -102,6 +102,45 @@ hidl_remove_fingerprint(FingerprintBackend *self, guint32 finger_id)
     return data && data->hidl && fingerprint_hidl_remove_fingerprint(data->hidl, finger_id);
 }
 
+static FingerprintSensorType
+hidl_get_sensor_type(FingerprintBackend *self)
+{
+    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
+    return (data && data->hidl) ? fingerprint_hidl_get_sensor_type(data->hidl) : SENSOR_UNKNOWN;
+}
+
+/* HIDL does not tell, the client has to know it for the device */
+static gboolean
+hidl_get_sensor_location(FingerprintBackend *self, gint32 *x, gint32 *y, gint32 *radius)
+{
+    (void) self;
+    (void) x;
+    (void) y;
+    (void) radius;
+    return FALSE;
+}
+
+static gboolean
+hidl_finger_down(FingerprintBackend *self, gint32 x, gint32 y, gfloat minor, gfloat major)
+{
+    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
+    return data && data->hidl && fingerprint_hidl_finger_down(data->hidl, x, y, minor, major);
+}
+
+/* HIDL has no such call, the HAL starts on onFingerDown */
+static gboolean
+hidl_sensor_is_illuminated(FingerprintBackend *self)
+{
+    return hidl_get_sensor_type(self) == SENSOR_UNDER_SCREEN_OPTICAL;
+}
+
+static gboolean
+hidl_finger_up(FingerprintBackend *self)
+{
+    FingerprintHidlData *data = (FingerprintHidlData *)self->impl_data;
+    return data && data->hidl && fingerprint_hidl_finger_up(data->hidl);
+}
+
 static void
 hidl_cleanup(FingerprintBackend *self)
 {
@@ -124,7 +163,12 @@ fingerprint_hidl_backend_new(FingerprintBackendCallbacks callbacks)
         .perform_authentication = hidl_perform_authentication,
         .cancel_operation = hidl_cancel_operation,
         .remove_fingerprint = hidl_remove_fingerprint,
-        .cleanup = hidl_cleanup
+        .cleanup = hidl_cleanup,
+        .get_sensor_type = hidl_get_sensor_type,
+        .get_sensor_location = hidl_get_sensor_location,
+        .finger_down = hidl_finger_down,
+        .sensor_is_illuminated = hidl_sensor_is_illuminated,
+        .finger_up = hidl_finger_up
     };
 
     FingerprintBackend *backend = fingerprint_backend_new(vtable, callbacks);

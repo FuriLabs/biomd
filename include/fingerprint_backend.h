@@ -7,6 +7,7 @@
 #define FINGERPRINT_BACKEND_H
 
 #include <glib.h>
+#include "biomd_enums.h"
 
 typedef struct _FingerprintBackend FingerprintBackend;
 
@@ -121,6 +122,51 @@ typedef struct {
     * @param self The backend instance
     */
    void (*cleanup)(FingerprintBackend *self);
+
+   /**
+    * Get the kind of sensor
+    * @param self The backend instance
+    * @return SENSOR_UNKNOWN if it is not under the display
+    */
+   FingerprintSensorType (*get_sensor_type)(FingerprintBackend *self);
+
+   /**
+    * Get the location of an under-display sensor
+    * @param self The backend instance
+    * @param x Out: centre in display pixels
+    * @param y Out: centre in display pixels
+    * @param radius Out: radius in display pixels
+    * @return TRUE for an under-display sensor, FALSE for any other
+    */
+   gboolean (*get_sensor_location)(FingerprintBackend *self,
+                                   gint32 *x, gint32 *y, gint32 *radius);
+
+   /**
+    * Pass on a finger put on an under-display sensor
+    * @param self The backend instance
+    * @param x Centre of the touch in display pixels
+    * @param y Centre of the touch in display pixels
+    * @param minor Short axis of the touch in display pixels
+    * @param major Long axis of the touch in display pixels
+    * @return FALSE if the HAL is not waiting for a finger
+    */
+   gboolean (*finger_down)(FingerprintBackend *self, gint32 x, gint32 y,
+                           gfloat minor, gfloat major);
+
+   /**
+    * Pass on that the panel is lit over an optical under-display sensor,
+    * after the finger is down. Only for SENSOR_UNDER_SCREEN_OPTICAL.
+    * @param self The backend instance
+    * @return FALSE for any other sensor, or if the HAL is not waiting for it
+    */
+   gboolean (*sensor_is_illuminated)(FingerprintBackend *self);
+
+   /**
+    * Pass on that the finger has left an under-display sensor
+    * @param self The backend instance
+    * @return FALSE if the HAL is not waiting for it
+    */
+   gboolean (*finger_up)(FingerprintBackend *self);
 } FingerprintBackendVTable;
 
 struct _FingerprintBackend {
@@ -227,6 +273,81 @@ fingerprint_backend_remove_fingerprint(FingerprintBackend *backend, guint32 fing
    g_return_val_if_fail(backend != NULL, FALSE);
    g_return_val_if_fail(backend->vtable.remove_fingerprint != NULL, FALSE);
    return backend->vtable.remove_fingerprint(backend, finger_id);
+}
+
+/**
+* Get the kind of sensor
+* @param backend The backend instance
+* @return SENSOR_UNKNOWN if it is not under the display
+*/
+static inline FingerprintSensorType
+fingerprint_backend_get_sensor_type(FingerprintBackend *backend)
+{
+   g_return_val_if_fail(backend != NULL, SENSOR_UNKNOWN);
+   g_return_val_if_fail(backend->vtable.get_sensor_type != NULL, SENSOR_UNKNOWN);
+   return backend->vtable.get_sensor_type(backend);
+}
+
+/**
+* Get the location of an under-display sensor
+* @param backend The backend instance
+* @param x Out: centre in display pixels
+* @param y Out: centre in display pixels
+* @param radius Out: radius in display pixels
+* @return TRUE for an under-display sensor, FALSE for any other
+*/
+static inline gboolean
+fingerprint_backend_get_sensor_location(FingerprintBackend *backend, gint32 *x,
+                                        gint32 *y, gint32 *radius)
+{
+   g_return_val_if_fail(backend != NULL, FALSE);
+   g_return_val_if_fail(backend->vtable.get_sensor_location != NULL, FALSE);
+   return backend->vtable.get_sensor_location(backend, x, y, radius);
+}
+
+/**
+ * Pass on a finger put on an under-display sensor
+ * @param backend The backend instance
+ * @param x Centre of the touch in display pixels
+ * @param y Centre of the touch in display pixels
+ * @param minor Short axis of the touch in display pixels
+ * @param major Long axis of the touch in display pixels
+ * @return FALSE if the HAL is not waiting for a finger
+ */
+static inline gboolean
+fingerprint_backend_finger_down(FingerprintBackend *backend, gint32 x, gint32 y,
+                                gfloat minor, gfloat major)
+{
+   g_return_val_if_fail(backend != NULL, FALSE);
+   g_return_val_if_fail(backend->vtable.finger_down != NULL, FALSE);
+   return backend->vtable.finger_down(backend, x, y, minor, major);
+}
+
+/**
+ * Pass on that the panel is lit over an optical under-display sensor,
+ * after the finger is down. Only for SENSOR_UNDER_SCREEN_OPTICAL.
+ * @param backend The backend instance
+ * @return FALSE for any other sensor, or if the HAL is not waiting for it
+ */
+static inline gboolean
+fingerprint_backend_sensor_is_illuminated(FingerprintBackend *backend)
+{
+   g_return_val_if_fail(backend != NULL, FALSE);
+   g_return_val_if_fail(backend->vtable.sensor_is_illuminated != NULL, FALSE);
+   return backend->vtable.sensor_is_illuminated(backend);
+}
+
+/**
+ * Pass on that the finger has left an under-display sensor
+ * @param backend The backend instance
+ * @return FALSE if the HAL is not waiting for it
+ */
+static inline gboolean
+fingerprint_backend_finger_up(FingerprintBackend *backend)
+{
+   g_return_val_if_fail(backend != NULL, FALSE);
+   g_return_val_if_fail(backend->vtable.finger_up != NULL, FALSE);
+   return backend->vtable.finger_up(backend);
 }
 
 /**

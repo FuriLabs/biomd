@@ -466,7 +466,10 @@ handle_fingerprint_method_call(GDBusConnection *connection,
     BiomFingerprint *self = (BiomFingerprint *)user_data;
 
     if (self->current_state != STATE_IDLE &&
-        !(g_strcmp0(method_name, "StopEnroll") == 0 || g_strcmp0(method_name, "StopIdentify") == 0)) {
+        !(g_strcmp0(method_name, "StopEnroll") == 0 || g_strcmp0(method_name, "StopIdentify") == 0 ||
+          g_strcmp0(method_name, "FingerDown") == 0 ||
+          g_strcmp0(method_name, "SensorIsIlluminated") == 0 ||
+          g_strcmp0(method_name, "FingerUp") == 0)) {
 
         const gchar *state_name;
         switch (self->current_state) {
@@ -672,6 +675,31 @@ handle_fingerprint_method_call(GDBusConnection *connection,
         }
 
         g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", success));
+    } else if (g_strcmp0(method_name, "FingerDown") == 0) {
+        gint32 x, y;
+        gdouble minor, major;
+        gboolean success = FALSE;
+
+        g_variant_get(parameters, "(iidd)", &x, &y, &minor, &major);
+        if (self->backend_available && self->current_state != STATE_IDLE)
+            success = fingerprint_backend_finger_down(self->backend, x, y,
+                                                      (gfloat)minor, (gfloat)major);
+
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", success));
+    } else if (g_strcmp0(method_name, "SensorIsIlluminated") == 0) {
+        gboolean success = FALSE;
+
+        if (self->backend_available && self->current_state != STATE_IDLE)
+            success = fingerprint_backend_sensor_is_illuminated(self->backend);
+
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", success));
+    } else if (g_strcmp0(method_name, "FingerUp") == 0) {
+        gboolean success = FALSE;
+
+        if (self->backend_available && self->current_state != STATE_IDLE)
+            success = fingerprint_backend_finger_up(self->backend);
+
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", success));
     } else if (g_strcmp0(method_name, "GetFingerEnrollmentDate") == 0) {
         const gchar *finger_name = NULL;
         g_variant_get(parameters, "(&s)", &finger_name);
@@ -738,6 +766,20 @@ handle_fingerprint_get_property(GDBusConnection *connection,
         return g_variant_new_int32(self->acquisition_info);
     } else if (g_strcmp0(property_name, "HardwareAvailable") == 0) {
         return g_variant_new_boolean(self->backend_available);
+    } else if (g_strcmp0(property_name, "SensorType") == 0) {
+        FingerprintSensorType type = SENSOR_UNKNOWN;
+
+        if (self->backend_available)
+            type = fingerprint_backend_get_sensor_type(self->backend);
+
+        return g_variant_new_int32(type);
+    } else if (g_strcmp0(property_name, "SensorLocation") == 0) {
+        gint32 x = -1, y = -1, radius = 0;
+
+        if (self->backend_available)
+            fingerprint_backend_get_sensor_location(self->backend, &x, &y, &radius);
+
+        return g_variant_new("(iii)", x, y, radius);
     } else if (g_strcmp0(property_name, "ValidFingerNames") == 0) {
         GVariantBuilder builder;
         g_variant_builder_init(&builder, G_VARIANT_TYPE("as"));
