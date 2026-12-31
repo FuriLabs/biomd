@@ -84,8 +84,27 @@ $(TARGET_FPRINTD):
 $(TARGET_PAM):
 	$(CC) $(CFLAGS_PAM) $(SOURCES_PAM) -o $(TARGET_PAM) $(LDFLAGS_PAM)
 
+TESTS =
+
+# The face backend against a made-up libfart: it needs libfart's headers only.
+ifneq ($(WITH_FACE),0)
+TEST_FACE_TENSORFLOW_FART = tests/test_face_tensorflow_fart
+TESTS += $(TEST_FACE_TENSORFLOW_FART)
+
+$(TEST_FACE_TENSORFLOW_FART): tests/test_face_tensorflow_fart.c src/face_tensorflow_fart.c include/face_tensorflow_fart.h
+	$(CC) $(ENV_CFLAGS) `pkg-config --cflags glib-2.0 libcrypto` -Iinclude \
+		-o $@ tests/test_face_tensorflow_fart.c $(ENV_LDFLAGS) `pkg-config --libs glib-2.0 libcrypto`
+endif
+
+# 77 is a test that could not run here.
+check: $(TESTS)
+	@for t in $(TESTS); do \
+		echo ./$$t; ./$$t; r=$$?; \
+		[ $$r -eq 0 ] || [ $$r -eq 77 ] || exit $$r; \
+	done
+
 clean:
-	rm -f $(TARGET) $(TARGET_SESSION) $(TARGET_FPRINTD) $(TARGET_PAM)
+	rm -f $(TARGET) $(TARGET_SESSION) $(TARGET_FPRINTD) $(TARGET_PAM) $(TESTS)
 
 install: all
 	install -d $(DESTDIR)$(PREFIX)/sbin
@@ -123,4 +142,4 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/lib/systemd/system/fprintd.service.d/10-biomd.conf
 	rm -f $(DESTDIR)$(PREFIX)/include/biomd/biomd_enums.h
 
-.PHONY: all clean install uninstall
+.PHONY: all check clean install uninstall
